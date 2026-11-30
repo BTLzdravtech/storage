@@ -1,0 +1,12 @@
+<odoo noupdate="1">
+    <record id="ir_cron_move_db_attachments_to_filestore" model="ir.cron">
+      <field name="name">Move attachments kept off the object storage to the filestore</field>
+      <field name="model_id" ref="base.model_ir_attachment" />
+      <field name="user_id" ref="base.user_root" />
+      <field name="state">code</field>
+      <field name="code">model._move_db_attachments_to_filestore()</field>
+      <field name="interval_number">1</field>
+      <field name="interval_type">hours</field>
+      <field name="active" eval="True" />
+    </record>
+</odoo>

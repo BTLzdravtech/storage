@@ -426,6 +426,24 @@ class TestMoveDbAttachmentsToFilestore(KeepInFilestoreCase):
         self._run()
         self._assert_in_filestore(image, self.small)
 
+    def test_spent_cron_budget_still_moves_one_batch(self):
+        first = self._db_row("a.png", self.small)
+        second_data = self._bytes(b"\x89PNG second image")
+        second = self._db_row("b.png", second_data)
+        deactivations = []
+
+        def budget_spent(cron, processed=0, *, remaining=None, deactivate=False):
+            deactivations.append(deactivate)
+            return 0
+
+        self.patch(type(self.env["ir.cron"]), "_commit_progress", budget_spent)
+        self.Attachment._move_db_attachments_to_filestore(batch_size=1)
+        self.env.invalidate_all()
+        fname = self.Attachment._filestore_fname(sha1(self.small))
+        self.assertEqual(self._row(first)[0], fname)
+        self.assertIsNone(self._row(second)[0], "the run stops after the batch")
+        self.assertFalse(any(deactivations))
+
     def test_low_disk_space_pauses_without_deactivating(self):
         image = self._db_row("a.png", self.small)
         usage = namedtuple("usage", "total used free")(10, 10, 0)

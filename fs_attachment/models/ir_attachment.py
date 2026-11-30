@@ -1146,22 +1146,23 @@ class IrAttachment(models.Model):
         stats = dict.fromkeys(
             ("released", "restored", "copied", "anomaly", "error", "locked"), 0
         )
-        time_left = cron._commit_progress(remaining=self._filestore_migration_todo())
+        cron._commit_progress(remaining=self._filestore_migration_todo())
         interrupted = False
         for phase in (
             self._filestore_release_db_copies,
             self._filestore_copy_db_attachments,
         ):
             last_id = 0
-            while last_id is not None:
-                if time_left < 60:
-                    interrupted = True
-                    break
+            while last_id is not None and not interrupted:
                 if not self._filestore_has_free_space(min_free_gb):
                     interrupted = True
                     break
                 last_id, processed = phase(last_id, batch_size, stats)
-                time_left = cron._commit_progress(processed)
+                # Check the time only after a batch: ir.cron's budget is a few seconds
+                # (MIN_TIME_PER_JOB), often spent on the count above, and a call that
+                # processes nothing is never called again in the same run.
+                if processed and not cron._commit_progress(processed):
+                    interrupted = True
         _logger.info("filestore migration: %s", stats)
         if not interrupted and not (
             stats["released"] or stats["restored"] or stats["copied"] or stats["locked"]
