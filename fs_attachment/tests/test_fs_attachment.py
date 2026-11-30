@@ -329,6 +329,9 @@ class TestFSAttachment(TestFSAttachmentCommon):
         self.assertEqual(attachment.fs_url_path, attachment_path)
 
     def test_force_attachment_in_db_rules(self):
+        # with the filestore as Odoo's location, rule matches go there instead
+        # (see test_keep_in_filestore)
+        self.env["ir.config_parameter"].sudo().set_param("ir_attachment.location", "db")
         self.temp_backend.use_as_default_for_attachments = True
         # force storage in db for text/plain
         self.temp_backend.force_db_for_default_attachment_rules = '{"text/plain": 0}'
@@ -341,6 +344,7 @@ class TestFSAttachment(TestFSAttachmentCommon):
         self.assertEqual(attachment.mimetype, "text/plain")
 
     def test_force_storage_to_db(self):
+        self.env["ir.config_parameter"].sudo().set_param("ir_attachment.location", "db")
         self.temp_backend.use_as_default_for_attachments = True
         attachment = self.ir_attachment_model.create(
             {"name": "test.txt", "raw": b"content"}
@@ -364,7 +368,8 @@ class TestFSAttachment(TestFSAttachmentCommon):
             {"name": "test.txt", "raw": b"content"}
         )
         self.env.flush_all()
-        fs_path = self.ir_attachment_model._filestore() + "/" + attachment.store_fname
+        local_fname = attachment.store_fname
+        fs_path = self.ir_attachment_model._filestore() + "/" + local_fname
         self.assertTrue(os.path.exists(fs_path))
         self.assertEqual(os.listdir(self.temp_dir), [])
         # we decide to force the storage in the filestore
@@ -376,11 +381,18 @@ class TestFSAttachment(TestFSAttachmentCommon):
             ) as clean_fs,
         ):
             self.ir_attachment_model.force_storage()
-            clean_fs.assert_called_once()
+            # filestore files are shared by checksum: only the GC may remove them
+            clean_fs.assert_not_called()
         # files into the filestore must be moved to our filesystem storage
         filename = f"test-{attachment.id}-0.txt"
         self.assertEqual(attachment.store_fname, f"tmp_dir://{filename}")
         self.assertIn(filename, os.listdir(self.temp_dir))
+        # kept on disk, queued for the filestore GC. Not run here: inside this
+        # uncommitted transaction it would also collect the files of every other
+        # attachment force_storage() just moved, and the rollback cannot restore them.
+        self.assertTrue(os.path.exists(fs_path))
+        checklist = self.ir_attachment_model._full_path("checklist")
+        self.assertTrue(os.path.exists(os.path.join(checklist, local_fname)))
 
     @mute_logger("odoo.addons.fs_attachment.models.ir_attachment")
     def test_force_storage_to_fs_ignore_missing_file(self):

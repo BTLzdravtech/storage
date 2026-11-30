@@ -4,14 +4,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
 import mimetypes
 import os
 import re
+import shutil
 import time
-from contextlib import closing, contextmanager
+import uuid
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import fsspec
@@ -231,13 +234,20 @@ class IrAttachment(models.Model):
         storage = self.env.context.get("storage_location") or self._storage()
         if data and storage in self._get_storage_codes():
             if self._store_in_db_instead_of_object_storage(data, mimetype):
-                # Force storing data in the database, overriding the filestore logic.
-                values.update(
-                    {
-                        "store_fname": False,
-                        "db_datas": data,
-                    }
-                )
+                # ------------------------ BTL Monkey Patch - START ------------------------------ #
+                # The rules mean "keep off the object storage": keep the file where Odoo itself
+                # would (the filestore by default), not unconditionally in the database.
+                # _file_write writes the file once this row is flushed.
+                if self._native_storage() == "file":
+                    values.update(
+                        {
+                            "store_fname": self._filestore_fname(values["checksum"]),
+                            "db_datas": False,
+                        }
+                    )
+                else:
+                    values.update({"store_fname": False, "db_datas": data})
+                # ---------------------------------- END ----------------------------------------- #
             else:
                 # Uses the full object storage path; standard Odoo uses a relative path.
                 path = self._get_fs_path(storage, data)
@@ -254,6 +264,8 @@ class IrAttachment(models.Model):
     ###########################################################
     @api.model
     def _storage(self):
+        if self.env.context.get("fs_attachment_native_storage"):
+            return self._native_storage()
         # We check if a filesystem storage is configured for attachments
         storage = self.env["fs.storage"].get_default_storage_code_for_attachments()
         if not storage:
@@ -359,10 +371,60 @@ class IrAttachment(models.Model):
     def _file_write(self, bin_data, checksum):
         location = self.env.context.get("storage_location") or self._storage()
         if location in self._get_storage_codes():
-            filename = self._storage_file_write(bin_data)
+            # ------------------------ BTL Monkey Patch - START ------------------------------ #
+            # Core calls _file_write only after the rows are inserted/flushed, so the rows
+            # tell where these bytes belong. The filestore file must be written only after
+            # its row exists: that ordering is what stops the filestore GC from collecting it.
+            in_filestore, in_storage = self._fs_referenced_locations(
+                location, bin_data, checksum
+            )
+            filename = None
+            if in_filestore:
+                filename = super()._file_write(bin_data, checksum)
+            # nothing referencing either location (e.g. AttachmentFileLikeAdapter's
+            # placeholder) keeps the historical behaviour: write to the storage
+            if in_storage or not in_filestore:
+                filename = self._storage_file_write(bin_data)
+            # ---------------------------------- END ----------------------------------------- #
         else:
             filename = super()._file_write(bin_data, checksum)
         return filename
+
+    @api.model
+    def _native_storage(self):
+        """Odoo's own attachment location ('file' or 'db'), ignoring fs storages."""
+        return super()._storage()
+
+    @api.model
+    def _filestore_fname(self, checksum):
+        """store_fname of ``checksum`` in Odoo's filestore; must match core ``_get_path``."""
+        return f"{checksum[:2]}/{checksum}"
+
+    @api.model
+    def _fs_referenced_locations(self, storage, bin_data, checksum):
+        """Return (filestore, storage): whether a row references these bytes at each
+        location."""
+        if self._native_storage() != "file":
+            return False, False
+        filestore_fname = self._filestore_fname(checksum)
+        storage_fname = f"{storage}://{self._get_fs_path(storage, bin_data)}"
+        self.flush_model(["store_fname"])
+        self.env.cr.execute(
+            "SELECT DISTINCT store_fname FROM ir_attachment WHERE store_fname IN %s",
+            ((filestore_fname, storage_fname),),
+        )
+        referenced = {row[0] for row in self.env.cr.fetchall()}
+        return filestore_fname in referenced, storage_fname in referenced
+
+    @api.autovacuum
+    def _gc_file_store(self):
+        # core skips the filestore GC whenever _storage() is not 'file'; with an fs storage
+        # as default the filestore still holds files (legacy + rule-matched), collect them
+        if self._storage() in self._get_storage_codes():
+            return super(
+                IrAttachment, self.with_context(fs_attachment_native_storage=True)
+            )._gc_file_store()
+        return super()._gc_file_store()
 
     @api.model
     def _file_delete(self, fname) -> None:  # pylint: disable=missing-return
@@ -913,7 +975,6 @@ class IrAttachment(models.Model):
         with self._do_in_new_env(new_cr=new_cr) as new_env:
             model_env = new_env["ir.attachment"]
             ids = model_env.search(domain).ids
-            files_to_clean = []
             for attachment_id in ids:
                 try:
                     with new_env.cr.savepoint():
@@ -936,19 +997,14 @@ class IrAttachment(models.Model):
                         # ALL the attachments on each loop.
                         new_env.clear()
                         attachment = model_env.browse(attachment_id)
-                        path = attachment._move_attachment_to_store()
-                        if path:
-                            files_to_clean.append(path)
+                        attachment._move_attachment_to_store()
                 except psycopg2.OperationalError:
                     _logger.error(
                         "Could not migrate attachment %s to S3", attachment_id
                     )
-
-            # delete the files from the filesystem once we know the changes
-            # have been committed in ir.attachment
-            if files_to_clean:
-                new_env.cr.commit()
-                clean_fs(files_to_clean)
+            # BTL: no clean_fs() here. Filestore files are shared by checksum, and the
+            # rewrite already queued the old file for the filestore GC. Only the GC may
+            # unlink it, because it checks references under a table lock.
 
     def delete_filestore_staging(self):
         """
@@ -1035,7 +1091,6 @@ class IrAttachment(models.Model):
                 len(ids),
                 sum(attachments.mapped("file_size")) / 1000 / 1000,
             )
-            files_to_clean = []
             for attachment_id in ids:
                 try:
                     with new_env.cr.savepoint():
@@ -1051,19 +1106,300 @@ class IrAttachment(models.Model):
                         # on each iteration of the loop
                         new_env.clear()
                         attachment = model_env.browse(attachment_id)
-                        path = attachment._move_attachment_to_store()
-                        if path:
-                            files_to_clean.append(path)
+                        attachment._move_attachment_to_store()
                 except psycopg2.OperationalError:
                     _logger.error(
                         "Could not migrate attachment %s to S3", attachment_id
                     )
+            # BTL: no clean_fs() here, see _force_storage_to_object_storage
 
-            # delete the files from the filesystem once we know the changes
-            # have been committed in ir.attachment
-            if files_to_clean:
-                new_env.cr.commit()
-                clean_fs(files_to_clean)
+    ##################################################################
+    # BTL: move rule-matched attachments from the database to the filestore #
+    ##################################################################
+
+    @api.model
+    def _move_db_attachments_to_filestore(self, batch_size=200, min_free_gb=5):
+        """Move attachments kept off the object storage by the force-db rules from the
+        database to the filestore, where ``_get_datas_related_values`` now puts them.
+
+        Each run first drops the database copy of rows copied by an *earlier* run once
+        their file is verified on disk (or rewrites the file from that copy), then copies
+        more rows while keeping their database copy. Bytes therefore leave the database
+        only after their file has survived a commit. The cron deactivates itself once a
+        run finds nothing left to do.
+        """
+        if not self.env.is_system():
+            raise AccessError(
+                self.env._("Only administrators can execute this action.")
+            )
+        if (
+            self._storage() not in self._get_storage_codes()
+            or self._native_storage() != "file"
+        ):
+            _logger.info("filestore migration: no object storage default, nothing to do")
+            return
+        # before any progress is reported: a run that reports work left is rescheduled
+        # immediately, which would spin while the disk stays full
+        if not self._filestore_has_free_space(min_free_gb):
+            return
+        cron = self.env["ir.cron"]
+        stats = dict.fromkeys(
+            ("released", "restored", "copied", "anomaly", "error", "locked"), 0
+        )
+        time_left = cron._commit_progress(remaining=self._filestore_migration_todo())
+        interrupted = False
+        for phase in (
+            self._filestore_release_db_copies,
+            self._filestore_copy_db_attachments,
+        ):
+            last_id = 0
+            while last_id is not None:
+                if time_left < 60:
+                    interrupted = True
+                    break
+                if not self._filestore_has_free_space(min_free_gb):
+                    interrupted = True
+                    break
+                last_id, processed = phase(last_id, batch_size, stats)
+                time_left = cron._commit_progress(processed)
+        _logger.info("filestore migration: %s", stats)
+        if not interrupted and not (
+            stats["released"] or stats["restored"] or stats["copied"] or stats["locked"]
+        ):
+            cron._commit_progress(remaining=0, deactivate=True)
+
+    @api.model
+    def _filestore_migration_todo(self):
+        domain = self._filestore_migration_domain()
+        to_copy = self.sudo().search_count(domain) if domain else 0
+        self.env.cr.execute(
+            "SELECT COUNT(*) FROM ir_attachment WHERE db_datas IS NOT NULL"
+            " AND store_fname IS NOT NULL AND store_fname NOT LIKE %s",
+            ("%://%",),
+        )
+        return to_copy + self.env.cr.fetchone()[0]
+
+    @api.model
+    def _filestore_migration_domain(self):
+        rules_domain = self._store_in_db_instead_of_object_storage_domain()
+        if not rules_domain:
+            return None
+        return Domain.AND(
+            [
+                Domain(
+                    [
+                        ("type", "=", "binary"),
+                        ("store_fname", "=", False),
+                        ("db_datas", "!=", False),
+                        # see _force_storage_to_object_storage for this res_field trick
+                        "|",
+                        ("res_field", "=", False),
+                        ("res_field", "!=", False),
+                    ]
+                ),
+                Domain(rules_domain),
+            ]
+        )
+
+    @api.model
+    def _filestore_has_free_space(self, min_free_gb):
+        free = shutil.disk_usage(self._filestore()).free
+        if free < min_free_gb * 1024**3:
+            _logger.warning(
+                "filestore migration paused: %s GB free, %s GB required",
+                free // 1024**3,
+                min_free_gb,
+            )
+            return False
+        return True
+
+    @api.model
+    def _filestore_copy_db_attachments(self, last_id, limit, stats):
+        """Phase 1: copy rows to the filestore, keeping their database copy."""
+        domain = self._filestore_migration_domain()
+        if not domain:
+            return None, 0
+        ids = (
+            self.sudo()
+            .search(Domain.AND([domain, Domain("id", ">", last_id)]), order="id", limit=limit)
+            .ids
+        )
+        if not ids:
+            return None, 0
+        cr = self.env.cr
+        for attachment_id in ids:
+            row = self._filestore_lock_row(attachment_id, False, stats)
+            if not row:
+                continue
+            data, checksum, mimetype, _fname = row
+            if self._compute_checksum(data) != checksum:
+                stats["anomaly"] += 1
+                _logger.warning(
+                    "filestore migration: attachment %s content does not match its "
+                    "checksum, left in the database",
+                    attachment_id,
+                )
+                continue
+            if not self._store_in_db_instead_of_object_storage(data, mimetype):
+                stats["anomaly"] += 1
+                continue
+            fname = self._filestore_fname(checksum)
+            try:
+                with cr.savepoint():
+                    # row first, file second: the filestore GC cannot run while this
+                    # transaction holds the row, so it cannot collect the new file
+                    cr.execute(
+                        "UPDATE ir_attachment SET store_fname = %s"
+                        " WHERE id = %s AND store_fname IS NULL",
+                        (fname, attachment_id),
+                    )
+                    self._filestore_write_verified(fname, data)
+            except (OSError, ValueError):
+                stats["error"] += 1
+                _logger.warning(
+                    "filestore migration: could not copy attachment %s, left in the "
+                    "database",
+                    attachment_id,
+                    exc_info=True,
+                )
+                continue
+            stats["copied"] += 1
+        self.invalidate_model(["store_fname", "db_datas", "raw", "datas"])
+        return ids[-1], len(ids)
+
+    @api.model
+    def _filestore_release_db_copies(self, last_id, limit, stats):
+        """Phase 2: drop the database copy of rows whose filestore file is verified."""
+        cr = self.env.cr
+        cr.execute(
+            "SELECT id FROM ir_attachment"
+            " WHERE id > %s AND db_datas IS NOT NULL"
+            " AND store_fname IS NOT NULL AND store_fname NOT LIKE %s"
+            " ORDER BY id LIMIT %s",
+            (last_id, "%://%", limit),
+        )
+        ids = [row[0] for row in cr.fetchall()]
+        if not ids:
+            return None, 0
+        for attachment_id in ids:
+            row = self._filestore_lock_row(attachment_id, True, stats)
+            if not row:
+                continue
+            data, checksum, _mimetype, fname = row
+            if (
+                self._compute_checksum(data) != checksum
+                or fname != self._filestore_fname(checksum)
+            ):
+                stats["anomaly"] += 1
+                _logger.warning(
+                    "filestore migration: attachment %s has both a file and database "
+                    "content that do not match, left untouched",
+                    attachment_id,
+                )
+                continue
+            try:
+                with cr.savepoint():
+                    if self._filestore_file_checksum(fname) != checksum:
+                        # missing or damaged on disk: rewrite it, verify again next run
+                        self._filestore_write_verified(fname, data, overwrite=True)
+                        stats["restored"] += 1
+                        continue
+                    cr.execute(
+                        "UPDATE ir_attachment SET db_datas = NULL"
+                        " WHERE id = %s AND store_fname = %s",
+                        (attachment_id, fname),
+                    )
+            except (OSError, ValueError):
+                stats["error"] += 1
+                _logger.warning(
+                    "filestore migration: could not verify attachment %s, database "
+                    "copy kept",
+                    attachment_id,
+                    exc_info=True,
+                )
+                continue
+            stats["released"] += 1
+        self.invalidate_model(["store_fname", "db_datas", "raw", "datas"])
+        return ids[-1], len(ids)
+
+    @api.model
+    def _filestore_lock_row(self, attachment_id, copied, stats):
+        """Lock one row still holding database content, not yet ``copied`` to the
+        filestore or already copied; return (data, checksum, mimetype, store_fname), or
+        None when it is locked, changed concurrently or no longer in that state.
+
+        One row at a time: rule-matched content can be large (JS/CSS has no size limit).
+        """
+        cr = self.env.cr
+        query = (
+            "SELECT db_datas, checksum, mimetype, store_fname FROM ir_attachment"
+            " WHERE id = %s AND db_datas IS NOT NULL"
+            " AND store_fname IS NOT NULL AND store_fname NOT LIKE '%%://%%'"
+            " FOR UPDATE SKIP LOCKED"
+            if copied
+            else "SELECT db_datas, checksum, mimetype, store_fname FROM ir_attachment"
+            " WHERE id = %s AND db_datas IS NOT NULL AND store_fname IS NULL"
+            " FOR UPDATE SKIP LOCKED"
+        )
+        try:
+            with cr.savepoint():
+                cr.execute(query, (attachment_id,), log_exceptions=False)
+                row = cr.fetchone()
+        except psycopg2.errors.SerializationFailure:
+            # updated by a transaction committed after this one started: next run
+            row = None
+        if not row:
+            stats["locked"] += 1
+            return None
+        return bytes(row[0]), row[1], row[2] or "", row[3]
+
+    @api.model
+    def _filestore_file_checksum(self, fname):
+        """sha1 of the filestore file ``fname``, None if it does not exist."""
+        sha = hashlib.sha1(usedforsecurity=False)
+        try:
+            with open(self._full_path(fname), "rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    sha.update(chunk)
+        except FileNotFoundError:
+            return None
+        return sha.hexdigest()
+
+    @api.model
+    def _filestore_write_verified(self, fname, data, overwrite=False):
+        """Durably write ``data`` as filestore file ``fname`` and verify it.
+
+        Written to a temporary file, fsynced, then renamed over the target, so a crash
+        can never leave a truncated file under the checksum name, which later writes
+        of the same content would trust as it is (core _file_write skips existing files).
+        """
+        checksum = self._compute_checksum(data)
+        current = self._filestore_file_checksum(fname)
+        if current == checksum:
+            return
+        if current is not None and not overwrite:
+            raise ValueError("a different file already exists at this checksum path")
+        self._mark_for_gc(fname)
+        full_path = self._full_path(fname)
+        dirname = os.path.dirname(full_path)
+        os.makedirs(dirname, exist_ok=True)
+        tmp_path = os.path.join(dirname, f".{checksum}.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(tmp_path, "xb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, full_path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp_path)
+        dir_fd = os.open(dirname, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        if self._filestore_file_checksum(fname) != checksum:
+            raise ValueError("filestore file does not match after writing it")
 
 
 class AttachmentFileLikeAdapter:
@@ -1256,12 +1592,16 @@ class AttachmentFileLikeAdapter:
                     _storage,
                     new_filepath,
                 ) = self.attachment._fs_parse_store_fname(new_store_fname)
-                _fs, _storage, old_filepath = self.attachment._get_fs_parts()
             else:
                 new_filepath = self.attachment._full_path(new_store_fname)
-                old_filepath = self.attachment._full_path(self.attachment.store_fname)
                 filesystem = fsspec.filesystem("file")
             if "a" in self.mode:
+                # BTL: resolved only here, a filestore store_fname ("ab/<sha>") is not
+                # parsable as "<storage code>://<path>"
+                if self.attachment._is_file_from_a_storage(self.attachment.store_fname):
+                    _fs, _storage, old_filepath = self.attachment._get_fs_parts()
+                else:
+                    old_filepath = self.attachment._full_path(self.attachment.store_fname)
                 filesystem.cp_file(old_filepath, new_filepath)
             the_file = filesystem.open(
                 new_filepath,
